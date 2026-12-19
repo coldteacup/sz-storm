@@ -675,22 +675,94 @@ function New-RoundPath([System.Drawing.RectangleF]$r, [float]$rad) {
     $p.AddArc($r.X, $r.Bottom - $d, $d, $d, 90, 90)
     $p.CloseFigure(); $p
 }
-function New-BadgeIcon([string]$text, [System.Drawing.Color]$color) {
-    $bmp = New-Object System.Drawing.Bitmap 32, 32
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode = 'AntiAlias'; $g.TextRenderingHint = 'AntiAliasGridFit'
-    $g.Clear([System.Drawing.Color]::Transparent)
-    $brush = New-Object System.Drawing.SolidBrush $color
-    $g.FillEllipse($brush, 0, 0, 31, 31)
-    $size = if ($text.Length -ge 3) { 11 } else { 15 }
-    $font = New-Object System.Drawing.Font 'Segoe UI', $size, ([System.Drawing.FontStyle]::Bold), ([System.Drawing.GraphicsUnit]::Pixel)
-    $sf = New-Object System.Drawing.StringFormat; $sf.Alignment = 'Center'; $sf.LineAlignment = 'Center'
-    $g.DrawString($text, $font, [System.Drawing.Brushes]::White, (New-Object System.Drawing.RectangleF 0, 1, 32, 32), $sf)
-    $g.Dispose(); $font.Dispose(); $brush.Dispose()
-    $icon = ([System.Drawing.Icon]::FromHandle($bmp.GetHicon())).Clone()
-    $bmp.Dispose(); $icon
+# ---------- значок ----------
+if (-not ('SZIcon' -as [type])) {
+Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @"
+using System; using System.IO; using System.Drawing; using System.Drawing.Drawing2D; using System.Drawing.Imaging; using System.Drawing.Text;
+// Значок приложения: плитка с градиентом + снежинка / знак радиации / минуты. Рисуется отдельно под каждый размер.
+public static class SZIcon {
+    static GraphicsPath Tile(float s) {
+        float d = s * 0.54f, m = s < 24 ? 0f : s * 0.02f, w = s - 2 * m; GraphicsPath p = new GraphicsPath();
+        p.AddArc(m, m, d, d, 180, 90); p.AddArc(m + w - d, m, d, d, 270, 90); p.AddArc(m + w - d, m + w - d, d, d, 0, 90); p.AddArc(m, m + w - d, d, d, 90, 90);
+        p.CloseFigure(); return p;
+    }
+    public static Bitmap Draw(int size, string sign, Color top, Color bottom) {
+        Bitmap bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb); float s = size, c = s / 2f;
+        using (Graphics g = Graphics.FromImage(bmp)) {
+            g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            using (GraphicsPath t = Tile(s)) {
+                using (LinearGradientBrush b = new LinearGradientBrush(new RectangleF(0, -1, s, s + 2), top, bottom, 60f)) g.FillPath(b, t);
+                if (size >= 32) {
+                    g.SetClip(t);
+                    using (GraphicsPath gl = new GraphicsPath()) { gl.AddEllipse(-s * 0.3f, -s * 0.75f, s * 1.6f, s * 1.15f);
+                        using (LinearGradientBrush hb = new LinearGradientBrush(new RectangleF(0, -1, s, s * 0.45f), Color.FromArgb(75, 255, 255, 255), Color.FromArgb(8, 255, 255, 255), 90f)) g.FillPath(hb, gl); }
+                    g.ResetClip();
+                }
+            }
+            if (sign == "snow") Snow(g, s, c); else if (sign == "rad") Rad(g, s, c); else Num(g, s, sign);
+        }
+        return bmp;
+    }
+    static void Snow(Graphics g, float s, float c) {
+        float R = s * 0.36f, w = s < 20 ? 1.5f : Math.Max(s * 0.074f, 1.9f);
+        using (Pen p = new Pen(Color.White, w)) {
+            p.StartCap = LineCap.Round; p.EndCap = LineCap.Round; p.LineJoin = LineJoin.Round;
+            for (int i = 0; i < 6; i++) {
+                double a = Math.PI / 3 * i - Math.PI / 2; float dx = (float)Math.Cos(a), dy = (float)Math.Sin(a);
+                g.DrawLine(p, c, c, c + dx * R, c + dy * R);
+                if (s < 20) continue;                                   // на 16 px веточки слились бы в кашу
+                float k = R * 0.58f, l = R * 0.36f;
+                foreach (double q in new double[] { 0.85, -0.85 })
+                    g.DrawLine(p, c + dx * k, c + dy * k, c + dx * k + (float)Math.Cos(a + q) * l, c + dy * k + (float)Math.Sin(a + q) * l);
+            }
+        }
+    }
+    static void Rad(Graphics g, float s, float c) {
+        float R = s * 0.37f, r0 = s * 0.135f, dot = s * 0.085f;
+        using (GraphicsPath p = new GraphicsPath()) {
+            for (int i = 0; i < 3; i++) { float st = -120 + 120 * i; p.StartFigure(); p.AddArc(c - R, c - R, 2 * R, 2 * R, st, 60); p.AddArc(c - r0, c - r0, 2 * r0, 2 * r0, st + 60, -60); p.CloseFigure(); }
+            g.FillPath(Brushes.White, p);
+        }
+        g.FillEllipse(Brushes.White, c - dot, c - dot, dot * 2, dot * 2);
+    }
+    static void Num(Graphics g, float s, string t) {
+        using (GraphicsPath p = new GraphicsPath()) using (FontFamily f = new FontFamily("Segoe UI")) {
+            p.AddString(t, f, (int)FontStyle.Bold, 100, PointF.Empty, StringFormat.GenericTypographic);
+            RectangleF b = p.GetBounds(); float k = Math.Min(s * 0.62f / b.Height, s * 0.76f / b.Width);
+            using (Matrix m = new Matrix()) { m.Translate(s / 2f, s / 2f); m.Scale(k, k); m.Translate(-(b.X + b.Width / 2), -(b.Y + b.Height / 2)); p.Transform(m); }
+            g.FillPath(Brushes.White, p);
+        }
+    }
+    // .ico в памяти со всеми размерами: чётко при любом масштабе экрана
+    public static byte[] Ico(string sign, Color top, Color bottom) {
+        int[] sz = { 16, 20, 24, 28, 32, 40, 48, 64 }; byte[][] d = new byte[sz.Length][];
+        for (int i = 0; i < sz.Length; i++) using (Bitmap b = Draw(sz[i], sign, top, bottom)) d[i] = Dib(b);
+        MemoryStream ms = new MemoryStream(); BinaryWriter w = new BinaryWriter(ms);
+        w.Write((short)0); w.Write((short)1); w.Write((short)sz.Length); int off = 6 + 16 * sz.Length;
+        for (int i = 0; i < sz.Length; i++) { w.Write((byte)sz[i]); w.Write((byte)sz[i]); w.Write((short)0); w.Write((short)1); w.Write((short)32); w.Write(d[i].Length); w.Write(off); off += d[i].Length; }
+        foreach (byte[] x in d) w.Write(x); w.Flush(); return ms.ToArray();
+    }
+    static byte[] Dib(Bitmap b) {
+        int n = b.Width, mask = ((n + 31) / 32) * 4; MemoryStream ms = new MemoryStream(); BinaryWriter w = new BinaryWriter(ms);
+        w.Write(40); w.Write(n); w.Write(n * 2); w.Write((short)1); w.Write((short)32); w.Write(0); w.Write(n * n * 4 + mask * n); w.Write(0); w.Write(0); w.Write(0); w.Write(0);
+        for (int y = n - 1; y >= 0; y--) for (int x = 0; x < n; x++) w.Write(b.GetPixel(x, y).ToArgb());
+        w.Write(new byte[mask * n]); w.Flush(); return ms.ToArray();
+    }
 }
-
+"@
+}
+$IconLooks = @{
+    calm  = 'snow', '#4cc9ff', '#2459e6';  soon = '',    '#ffb545', '#f0641e';  storm  = 'snow', '#ff7a85', '#c81e4a'
+    risk  = 'rad',  '#ffc23d', '#e07a0c';  emis = 'rad', '#ff6b5e', '#c4162a';  nodata = 'snow', '#8b9bb4', '#4b5a73'
+}
+function Set-AppIcon([string]$look, [string]$num) {
+    $d = $IconLooks[$look]; $sign = if ($look -eq 'soon') { $num } else { $d[0] }
+    $bytes = [SZIcon]::Ico($sign, (C $d[1]), (C $d[2]))
+    $oldT = $tray.Icon; $oldF = $form.Icon
+    $tray.Icon = New-Object System.Drawing.Icon (New-Object System.IO.MemoryStream (,$bytes)), ([System.Windows.Forms.SystemInformation]::SmallIconSize)
+    $form.Icon = New-Object System.Drawing.Icon (New-Object System.IO.MemoryStream (,$bytes))
+    if ($oldT) { $oldT.Dispose() }; if ($oldF) { $oldF.Dispose() }
+}
 # Фон: ночная заснеженная Зона — сияние, луна, хребты, ели, ЛЭП, снег
 function New-Background([int]$W, [int]$H, [int]$S) {
     $bmp = New-Object System.Drawing.Bitmap ([int][math]::Ceiling($W * $Sc)), ([int][math]::Ceiling($H * $Sc))
@@ -1072,10 +1144,9 @@ $form.ClientSize = New-Object System.Drawing.Size (S $FormW), (S $BaseH)
 
 # ---------- трей ----------
 $tray = New-Object System.Windows.Forms.NotifyIcon
-$tray.Icon = New-BadgeIcon '..' ([System.Drawing.Color]::Gray)
+Set-AppIcon 'nodata' ''
 $tray.Text = 'SZ Storm EU'
 $tray.Visible = $true
-$form.Icon = $tray.Icon
 
 function Show-Main { $form.Show(); $form.WindowState = 'Normal'; $form.ShowInTaskbar = $true; $form.Activate(); $form.BringToFront() }
 $script:Quitting = $false
@@ -1228,19 +1299,17 @@ function Show-Alert([string]$title, [string]$msg, [string]$type = 'info') {
     if ($Settings.Sound -and $type -ne 'info') { Play-Alert $type }
 }
 
-# Иконка в трее: минуты до бури (или «!!» во время выброса, «Б» во время бури)
+# Значок: снежинка — спокойно, минуты — скоро буря, красная снежинка — буря, радиация — выброс
 function Update-Tray($sv, $ev) {
-    if ($ev.Live)     { $txt = '!!'; $c = $Col.live }
-    elseif ($sv.Live) { $txt = 'Б'; $c = $Col.live }
-    elseif ($sv.Next) { $m = [int][math]::Ceiling(($sv.Next - (Get-NowMs)) / 60000); $txt = if ($m -gt 99) { '99' } else { "$m" }; $c = $Col[$sv.Kind] }
-    else              { $txt = '..'; $c = $Col.nodata }
-    $key = "$txt|$c"
-    if ($State.TrayKey -ne $key) {
-        $old = $tray.Icon
-        $tray.Icon = New-BadgeIcon $txt $c; $form.Icon = $tray.Icon
-        $State.TrayKey = $key
-        if ($old) { $old.Dispose() }
-    }
+    $num = ''
+    $look = if ($ev.Live) { 'emis' }
+            elseif ($sv.Live) { 'storm' }
+            elseif ($sv.Kind -eq 'soon' -and $sv.Next) { $num = "$([int][math]::Max(1.0, [math]::Ceiling(($sv.Next - (Get-NowMs)) / 60000)))"; 'soon' }
+            elseif ($ev.Kind -in 'warm','soon' -and $ev.Pct -ge [int]$Settings.Threshold) { 'risk' }
+            elseif ($sv.Kind -eq 'nodata' -and $ev.Kind -eq 'nodata') { 'nodata' }
+            else { 'calm' }
+    $key = "$look|$num"
+    if ($State.TrayKey -ne $key) { Set-AppIcon $look $num; $State.TrayKey = $key }
     $t = "Буря: $($sv.Big)`nВыброс: $($ev.Big)"
     if ($t.Length -gt 63) { $t = $t.Substring(0, 63) }
     $tray.Text = $t
