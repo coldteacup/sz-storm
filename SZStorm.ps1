@@ -758,10 +758,11 @@ $IconLooks = @{
 function Set-AppIcon([string]$look, [string]$num) {
     $d = $IconLooks[$look]; $sign = if ($look -eq 'soon') { $num } else { $d[0] }
     $bytes = [SZIcon]::Ico($sign, (C $d[1]), (C $d[2]))
-    $oldT = $tray.Icon; $oldF = $form.Icon
+    $old = $State.Icons      # только свои: $form.Icon вначале — общая иконка Windows, её освобождать нельзя
     $tray.Icon = New-Object System.Drawing.Icon (New-Object System.IO.MemoryStream (,$bytes)), ([System.Windows.Forms.SystemInformation]::SmallIconSize)
     $form.Icon = New-Object System.Drawing.Icon (New-Object System.IO.MemoryStream (,$bytes))
-    if ($oldT) { $oldT.Dispose() }; if ($oldF) { $oldF.Dispose() }
+    $State.Icons = @($tray.Icon, $form.Icon)
+    foreach ($i in $old) { if ($i) { $i.Dispose() } }
 }
 # Фон: ночная заснеженная Зона — сияние, луна, хребты, ели, ЛЭП, снег
 function New-Background([int]$W, [int]$H, [int]$S) {
