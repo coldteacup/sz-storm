@@ -187,6 +187,7 @@ if (-not $OnceMode -and $ShotIdx -lt 0) {
 
 $ScriptDir    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SettingsPath = Join-Path $ScriptDir 'settings.json'
+$AppVersion = '1.2.0'
 
 # Выброс (как в SZ_CONFIG на szmap.ru)
 $EmissionDuration = 240
@@ -204,7 +205,7 @@ $StormAfterEr = 300          # первая буря начинается чер
 $Settings = [ordered]@{
     Threshold = 70; StormLead = 5; Sound = $true; HintShown = $false
     LastEnd = $null; LastStart = $null; StormAnchor = $null; StormAnchorSrc = $null; StormLastEnd = $null
-    VolStorm = 50; VolEmis = 50
+    VolStorm = 50; VolEmis = 50; AutoUpdate = $true
 }
 if (Test-Path $SettingsPath) {
     try {
@@ -1060,6 +1061,9 @@ $chkAuto.Add_CheckedChanged({
         } elseif (Test-Path $StartupLnk) { Remove-Item $StartupLnk -Force }
     } catch { [System.Windows.Forms.MessageBox]::Show("Не удалось: $($_.Exception.Message)") | Out-Null }
 })
+$chkUpd = Add-Check 'Автообновление' 166 48 ([bool]$Settings.AutoUpdate)
+$chkUpd.Add_CheckedChanged({ $Settings.AutoUpdate = $chkUpd.Checked; Save-Settings; $Upd.Next = Get-Date; $Upd.Ready = $null })
+[void](Add-SLbl "v$AppVersion" 334 51 $Col.Dim $Fonts.Small)
 $btnTest = New-GlassButton 'Тест' 0 0 70
 $form.Controls.Remove($btnTest); $setPanel.Controls.Add($btnTest); $btnTest.Location = New-Object System.Drawing.Point 306, 90; $btnTest.Height = 26
 $btnTest.Add_Click({ Show-Alert 'Буря через 5 мин' 'Так выглядит уведомление SZ Storm. Начало ≈ 20:16.' 'storm' })
@@ -1362,6 +1366,123 @@ function Update-UI {
     Test-Alerts $sv $ev
 }
 
+# ---------- автообновление ----------
+# Адрес по номеру репозитория: не сломается при смене ника, и чужой репозиторий с тем же именем не подставить
+$UpdApi  = 'https://api.github.com/repositories/1503670807/releases/latest'
+$UpdFrom = 'https://github.com/'
+$UpdDir  = Join-Path $ScriptDir 'update'
+$UpdScript = {
+    param($api, $from, $cur, $dir)
+    $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $h = @{ 'User-Agent' = 'SZStormNotifier' }
+    $r = Invoke-RestMethod -Uri $api -TimeoutSec 15 -Headers $h
+    if ("$($r.tag_name)" -notmatch '^v(\d+\.\d+\.\d+)$') { return }
+    $ver = $Matches[1]
+    if ([version]$ver -le [version]$cur) { return }
+    $badFile = Join-Path $dir 'bad.txt'
+    if ((Test-Path $badFile) -and ([IO.File]::ReadAllText($badFile).Trim() -eq $ver)) { return }
+    $a = @($r.assets | Where-Object { $_.name -eq 'SZ-Storm.zip' })[0]
+    if (-not $a -or -not "$($a.browser_download_url)".StartsWith($from) -or "$($a.digest)" -notmatch '^sha256:([0-9a-fA-F]{64})$') { return }
+    $sha = $Matches[1]
+    $new = Join-Path $dir 'new'; if (Test-Path $new) { Remove-Item $new -Recurse -Force }
+    [void](New-Item -ItemType Directory -Force $new)
+    $zip = Join-Path $dir 'new.zip'
+    Invoke-WebRequest -Uri $a.browser_download_url -OutFile $zip -TimeoutSec 60 -Headers $h -UseBasicParsing
+    if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $sha) { Remove-Item $zip -Force; return }
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $z = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        foreach ($n in 'SZStorm.ps1', 'Start SZ Storm.vbs') {
+            $e = @($z.Entries | Where-Object { $_.Name -eq $n -or $_.FullName.EndsWith("\$n") })
+            if ($e.Count -ne 1) { return }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($e[0], (Join-Path $new $n), $true)
+        }
+    } finally { $z.Dispose() }
+    Remove-Item $zip -Force
+    # скрипт целый и это действительно та версия, которая обещана
+    $err = $null; $app = Join-Path $new 'SZStorm.ps1'
+    [void][Management.Automation.Language.Parser]::ParseFile($app, [ref]$null, [ref]$err)
+    if ($err.Count -or -not [IO.File]::ReadAllText($app).Contains("`$AppVersion = '$ver'")) { return }
+    $ver
+}
+# Отдельный процесс: ждёт выхода приложения, меняет файлы, запускает новую версию; если та не ожила — возвращает старую
+$UpdHelper = @"
+param([int]`$AppPid, [string]`$Dir, [string]`$New, [string]`$Tray)
+`$u = Join-Path `$Dir 'update'; `$files = 'SZStorm.ps1', 'Start SZ Storm.vbs'
+function Start-App { `$a = '"' + (Join-Path `$Dir 'Start SZ Storm.vbs') + '"'; if (`$Tray -eq '1') { `$a += ' -tray' }; Start-Process "`$env:WINDIR\System32\wscript.exe" -ArgumentList `$a -WorkingDirectory `$Dir }
+Wait-Process -Id `$AppPid -Timeout 30 -ErrorAction SilentlyContinue
+if (Get-Process -Id `$AppPid -ErrorAction SilentlyContinue) { return }
+`$bk = Join-Path `$u 'backup'; [void](New-Item -ItemType Directory -Force `$bk)
+`$good = `$false
+try {
+    `$ErrorActionPreference = 'Stop'
+    foreach (`$f in `$files) { Copy-Item (Join-Path `$Dir `$f) `$bk -Force }
+    foreach (`$f in 'ok.txt', 'fail.txt') { Remove-Item (Join-Path `$u `$f) -Force -ErrorAction SilentlyContinue }
+    [IO.File]::WriteAllText((Join-Path `$u 'pending.txt'), `$New)
+    foreach (`$f in `$files) { Copy-Item (Join-Path `$u "new\`$f") `$Dir -Force }
+    Start-App
+    `$sw = [Diagnostics.Stopwatch]::StartNew(); `$ok = Join-Path `$u 'ok.txt'
+    while (-not `$good -and -not (Test-Path (Join-Path `$u 'fail.txt')) -and `$sw.Elapsed.TotalSeconds -lt 90) { Start-Sleep -Milliseconds 500; `$good = (Test-Path `$ok) -and ((Get-Content `$ok -Raw).Trim() -eq `$New) }
+} catch {}
+`$ErrorActionPreference = 'Continue'
+if (-not `$good) {
+    `$me = Join-Path `$Dir 'SZStorm.ps1'
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { `$_.CommandLine -and `$_.CommandLine.Contains(`$me) } | ForEach-Object { Stop-Process -Id `$_.ProcessId -Force; Wait-Process -Id `$_.ProcessId -Timeout 10 -ErrorAction SilentlyContinue }
+    foreach (`$f in `$files) { if (Test-Path (Join-Path `$bk `$f)) { Copy-Item (Join-Path `$bk `$f) `$Dir -Force } }
+    [IO.File]::WriteAllText((Join-Path `$u 'bad.txt'), `$New); Remove-Item (Join-Path `$u 'pending.txt') -Force -ErrorAction SilentlyContinue
+    Start-App
+}
+Remove-Item (Join-Path `$u 'new') -Recurse -Force -ErrorAction SilentlyContinue
+"@
+# Ошибка в работе окна: без системного окошка, запись в error.log. Сразу после обновления — сигнал вернуть прежнюю версию
+[System.Windows.Forms.Application]::add_ThreadException({
+    param($sender, $e)
+    try {
+        $log = Join-Path $ScriptDir 'error.log'
+        if ((Test-Path $log) -and (Get-Item $log).Length -gt 200KB) { Remove-Item $log -Force }
+        [IO.File]::AppendAllText($log, "$(Get-Date -Format 'dd.MM.yyyy HH:mm:ss') v$AppVersion $($e.Exception.Message)`r`n$($e.Exception.ErrorRecord.InvocationInfo.PositionMessage)`r`n")
+        if (Test-Path (Join-Path $UpdDir 'pending.txt')) { [IO.File]::WriteAllText((Join-Path $UpdDir 'fail.txt'), $AppVersion); Exit-App }
+    } catch {}
+})
+$Upd = @{ Job = $null; Handle = $null; Next = (Get-Date).AddSeconds(10); Ready = $null; Ticks = 0; Confirm = $null }
+# не перезапускаться перед бурей, во время бури или выброса и пока на экране уведомление
+function Test-UpdateMoment { (-not $toast.Visible) -and (-not $AlertQueue.Count) -and ("$($State.TrayKey)" -in 'calm|', 'nodata|') }
+function Update-App {
+    # первый запуск после обновления: показать уведомление и подтвердить, что новая версия жива
+    $Upd.Ticks++
+    $pend = Join-Path $UpdDir 'pending.txt'
+    if ($Upd.Ticks -eq 4 -and (Test-Path $pend)) {
+        $Upd.Confirm = [IO.File]::ReadAllText($pend).Trim()
+        Show-Alert 'SZ Storm обновился' "Теперь стоит версия $AppVersion." 'info'
+    } elseif ($Upd.Confirm -and $Upd.Ticks -ge 6 -and $toast.Visible) {
+        if ($Upd.Confirm -eq $AppVersion) { [IO.File]::WriteAllText((Join-Path $UpdDir 'ok.txt'), $AppVersion) }
+        Remove-Item $pend -Force -ErrorAction SilentlyContinue; $Upd.Confirm = $null
+    }
+    if (-not $Settings.AutoUpdate) { return }
+    if ($Upd.Job) {
+        if (-not $Upd.Handle.IsCompleted) { return }
+        try { $v = @($Upd.Job.EndInvoke($Upd.Handle))[-1]; if ($v) { $Upd.Ready = "$v" } } catch {}
+        $Upd.Job.Dispose(); $Upd.Job = $null
+    }
+    if ($Upd.Ready) {
+        if (-not (Test-UpdateMoment)) { return }
+        $ver = $Upd.Ready; $Upd.Ready = $null
+        try {
+            $hp = Join-Path $UpdDir 'apply.ps1'; [IO.File]::WriteAllText($hp, $UpdHelper, (New-Object Text.UTF8Encoding $true))
+            $tr = if ($form.Visible) { '0' } else { '1' }
+            Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$hp`" -AppPid $PID -Dir `"$ScriptDir`" -New $ver -Tray $tr"
+            Exit-App
+        } catch {}
+        return
+    }
+    if ((Get-Date) -ge $Upd.Next) {
+        $Upd.Next = (Get-Date).AddHours(3)
+        $ps = [PowerShell]::Create(); [void]$ps.AddScript($UpdScript).AddArgument($UpdApi).AddArgument($UpdFrom).AddArgument($AppVersion).AddArgument($UpdDir)
+        $Upd.Job = $ps; $Upd.Handle = $ps.BeginInvoke()
+    }
+}
+
 # ---------- таймер ----------
 $uiTimer = New-Object System.Windows.Forms.Timer
 $uiTimer.Interval = 1000
@@ -1371,6 +1492,7 @@ $uiTimer.Add_Tick({
     if ($AlertQueue.Count -and -not $toast.Visible) { $q = $AlertQueue.Dequeue(); Show-Alert $q[0] $q[1] $q[2] }
     if (((Get-Date) - $State.LastFetch).TotalSeconds -ge 20) { Start-Fetch }
     Update-UI
+    Update-App
 })
 
 Start-Fetch
