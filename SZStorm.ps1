@@ -187,7 +187,7 @@ if (-not $OnceMode -and $ShotIdx -lt 0) {
 
 $ScriptDir    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SettingsPath = Join-Path $ScriptDir 'settings.json'
-$AppVersion = '1.2.0'
+$AppVersion = '1.3.0'
 
 # Выброс (как в SZ_CONFIG на szmap.ru)
 $EmissionDuration = 240
@@ -198,6 +198,8 @@ $MaintThreshold   = 14400
 $StormDur    = 1840          # 20 с подготовка + 30 мин + 20 с затухание
 $StormGap    = 4230          # 70–71 мин от конца до следующего начала
 $StormMaxAge = 8 * 3600      # дольше прогноз от точки отсчёта не строим — накопится ошибка
+$SeasonApi = 'https://api.github.com/repositories/1503670807/contents/season.json'   # даты зимнего события: бури включаются и выключаются без обновления
+$StormEventStart = [double]([DateTimeOffset]'2026-12-09T00:00:00Z').ToUnixTimeMilliseconds()
 $StormEventEnd = [double]([DateTimeOffset]'2027-02-04T00:00:00Z').ToUnixTimeMilliseconds()   # по патчу 09.12.2026: бури до 3 февраля
 $StormAfterEr = 300          # первая буря начинается через ~3–6 мин после конца выброса (наблюдение: 18:29:46 → 18:35:04)
 
@@ -206,6 +208,7 @@ $Settings = [ordered]@{
     Threshold = 70; StormLead = 5; Sound = $true; HintShown = $false
     LastEnd = $null; LastStart = $null; StormAnchor = $null; StormAnchorSrc = $null; StormLastEnd = $null
     VolStorm = 50; VolEmis = 50; AutoUpdate = $true
+    StormFrom = $null; StormUntil = $null; SeasonOn = $null
 }
 if (Test-Path $SettingsPath) {
     try {
@@ -252,8 +255,8 @@ function Get-First { foreach ($a in $args) { if ($null -ne $a -and "$a" -ne '') 
 
 # ---------- загрузка (в фоне) ----------
 $FetchScript = {
-    param($token, $channel)
-    $res = @{ Lunar = $null; Szmap = $null; Storm = $null; LunarOk = $false; SzmapOk = $false; StormOk = $false
+    param($token, $channel, $season)
+    $res = @{ Season = $null; Lunar = $null; Szmap = $null; Storm = $null; LunarOk = $false; SzmapOk = $false; StormOk = $false
               Discord = $null; DiscordOk = $false; DiscordErr = $null }
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
     $h = @{ 'User-Agent' = 'SZStormNotifier/3.0'; 'Accept' = 'application/json' }
@@ -269,6 +272,13 @@ $FetchScript = {
         $j = Invoke-RestMethod -Uri 'https://lunar-zone.com/web-api/snowstorm/status' -TimeoutSec 10 -Headers $h
         if ($j.regions -and $j.regions.EU) { $res.Storm = $j.regions.EU; $res.StormOk = $true }
     } catch {}
+    if ($season) {
+        try {
+            $j = Invoke-RestMethod -Uri $season -TimeoutSec 10 -Headers @{ 'User-Agent' = 'SZStormNotifier'; 'Accept' = 'application/vnd.github.raw+json' }
+            if ($j -is [string]) { $j = $j | ConvertFrom-Json }
+            if ($j.storms) { $res.Season = $j.storms }
+        } catch {}
+    }
     if ($token -and $channel) {
         try {
             $dh = @{ 'Authorization' = "Bot $token"; 'User-Agent' = 'DiscordBot (https://github.com, 3.0) SZStormNotifier' }
@@ -295,6 +305,7 @@ $State = @{
     Fetch = $null; FetchHandle = $null; LastFetch = [datetime]::MinValue
     Notified = @{ start = $Settings.LastStart; chance = $null }
     StormWarnAt = 0.0; StormStartAt = 0.0; TrayKey = $null
+    SeasonNext = [datetime]::MinValue; SeasonOn = $true
 }
 
 function Set-StormAnchor([double]$startMs, [string]$src) {
@@ -419,6 +430,15 @@ function Merge-Result($res) {
     if ($starts.Count) { $s = ($starts | Measure-Object -Maximum).Maximum; if (-not $State.Start -or $s -gt $State.Start) { $State.Start = $s; $changed = $true } }
     if ($changed) { $Settings.LastEnd = $State.End; $Settings.LastStart = $State.Start; Save-Settings }
 
+    # даты события с GitHub
+    if ($res.Season) {
+        $f = ConvertTo-Ms $res.Season.from; $u = ConvertTo-Ms $res.Season.until
+        if ($f -and $u -and $u -gt $f) {
+            $State.SeasonNext = (Get-Date).AddHours(3)
+            if ("$f|$u" -ne "$($Settings.StormFrom)|$($Settings.StormUntil)") { $Settings.StormFrom = $f; $Settings.StormUntil = $u; Save-Settings }
+        }
+    }
+
     # Lunar (бури)
     if ($res.StormOk) {
         $State.StormOk = Get-Date
@@ -437,7 +457,8 @@ function Merge-Result($res) {
 function Start-Fetch {
     if ($State.Fetch) { return }
     $ps = [PowerShell]::Create()
-    [void]$ps.AddScript($FetchScript).AddArgument('').AddArgument('')
+    $season = ''; if ((Get-Date) -ge $State.SeasonNext) { $season = $SeasonApi; $State.SeasonNext = (Get-Date).AddMinutes(10) }
+    [void]$ps.AddScript($FetchScript).AddArgument('').AddArgument('').AddArgument($season)
     $State.Fetch = $ps; $State.FetchHandle = $ps.BeginInvoke(); $State.LastFetch = Get-Date
 }
 function Complete-Fetch {
@@ -449,6 +470,18 @@ function Complete-Fetch {
 
 # ---------- модель: буря ----------
 # Kind: live / soon / wait / nodata;  Big — главный текст;  Side — подпись справа;  Progress 0..1
+# Идёт ли сейчас зимнее событие с бурями: даты с GitHub (или встроенные) либо живая буря от Lunar
+function Test-StormSeason {
+    $now = Get-NowMs
+    if ($State.Storm -and $State.StormAt -and ($now - $State.StormAt) -lt 120000) {
+        $ph = Get-First $State.Storm.timeline.phase $State.Storm.phase
+        $fc = ConvertTo-Ms (Get-First $State.Storm.timeline.forecast_at $State.Storm.forecast_at)
+        if ($ph -in 'PREPARATION','ACTIVE','ENDING' -or ($fc -and $fc -gt $now)) { return $true }
+    }
+    $f = ConvertTo-Ms $Settings.StormFrom; $u = ConvertTo-Ms $Settings.StormUntil
+    if (-not $f -or -not $u) { $f = $StormEventStart; $u = $StormEventEnd }
+    return ($now -ge $f -and $now -lt $u)
+}
 function Get-StormView {
     $now = Get-NowMs
     $v = @{ Kind = 'nodata'; Big = 'нет данных'; Side = 'жду данных о выбросе'; Progress = 0.0; Next = $null; Live = $false; Approx = $true }
@@ -482,7 +515,7 @@ function Get-StormView {
     }
 
     # Зимнее событие закончилось — бурь больше нет (если только Lunar не покажет живую бурю выше)
-    if ($now -gt $StormEventEnd) {
+    if (-not (Test-StormSeason)) {
         $v.Kind = 'maint'; $v.Big = 'бурь нет'; $v.Side = 'зимнее событие закончилось'
         return $v
     }
@@ -618,7 +651,7 @@ if ($ParseIdx -ge 0) {
 }
 
 if ($OnceMode) {
-    Merge-Result (& $FetchScript '' '')
+    Merge-Result (& $FetchScript '' '' $SeasonApi)
     $s = Get-StormView; $e = Get-EmissionView
     "БУРЯ    {0} | {1} | {2:N2}" -f $s.Big, $s.Side, $s.Progress
     "ВЫБРОС  {0} | {1} | {2:N2}" -f $e.Big, $e.Side, $e.Progress
@@ -754,6 +787,7 @@ public static class SZIcon {
 }
 $IconLooks = @{
     calm  = 'snow', '#4cc9ff', '#2459e6';  soon = '',    '#ffb545', '#f0641e';  storm  = 'snow', '#ff7a85', '#c81e4a'
+    calmrad = 'rad', '#4cc9ff', '#2459e6';  nodatarad = 'rad', '#8b9bb4', '#4b5a73'
     risk  = 'rad',  '#ffc23d', '#e07a0c';  emis = 'rad', '#ff6b5e', '#c4162a';  nodata = 'snow', '#8b9bb4', '#4b5a73'
 }
 function Set-AppIcon([string]$look, [string]$num) {
@@ -1039,10 +1073,10 @@ function Add-Input([int]$x, [int]$y, [int]$w, [string]$text, [bool]$secret) {
     $setPanel.Controls.Add($t); $t
 }
 
-[void](Add-SLbl 'Буря: предупредить за' 12 14)
+$lblLead = Add-SLbl 'Буря: предупредить за' 12 14
 $cmbLead = Add-Combo @('2 мин','5 мин','10 мин','15 мин') "$([int]$Settings.StormLead) мин" 162 11
 $cmbLead.Add_SelectedIndexChanged({ $Settings.StormLead = [int]($cmbLead.SelectedItem -replace '\D', ''); Save-Settings })
-[void](Add-SLbl 'Выброс: от' 240 14)
+$lblThr = Add-SLbl 'Выброс: от' 240 14
 $cmbThr = Add-Combo @('30%','50%','70%','90%','100%') "$([int]$Settings.Threshold)%" 314 11
 $cmbThr.Add_SelectedIndexChanged({ $Settings.Threshold = [int]($cmbThr.SelectedItem -replace '\D', ''); Save-Settings; $State.Notified.chance = $null })
 
@@ -1066,7 +1100,10 @@ $chkUpd.Add_CheckedChanged({ $Settings.AutoUpdate = $chkUpd.Checked; Save-Settin
 [void](Add-SLbl "v$AppVersion" 334 51 $Col.Dim $Fonts.Small)
 $btnTest = New-GlassButton 'Тест' 0 0 70
 $form.Controls.Remove($btnTest); $setPanel.Controls.Add($btnTest); $btnTest.Location = New-Object System.Drawing.Point 306, 90; $btnTest.Height = 26
-$btnTest.Add_Click({ Show-Alert 'Буря через 5 мин' 'Так выглядит уведомление SZ Storm. Начало ≈ 20:16.' 'storm' })
+$btnTest.Add_Click({
+    if ($State.SeasonOn) { Show-Alert 'Буря через 5 мин' 'Так выглядит уведомление SZ Storm. Начало ≈ 20:16.' 'storm' }
+    else { Show-Alert 'Шанс выброса 75%' 'Так выглядит уведомление SZ Storm.' 'emis' }
+})
 
 # ---------- звук: переключатель и громкость ----------
 function Add-Toggle([int]$x, [int]$y, [bool]$on, [scriptblock]$changed) {
@@ -1135,10 +1172,10 @@ $tglSound = Add-Toggle 56 92 ([bool]$Settings.Sound) {
     $volStorm.Invalidate(); $volEmis.Invalidate()
 }
 $lblSndState.Text = if ($Settings.Sound) { 'включён' } else { 'выключен' }
-[void](Add-SLbl 'Буря' 12 124)
+$lblSV = Add-SLbl 'Буря' 12 124
 $lblVS = Add-SLbl "$([int]$Settings.VolStorm)%" 334 124 $Col.Muted
 $volStorm = Add-Volume 76 122 252 'VolStorm' (C '#7dd3fc') $lblVS
-[void](Add-SLbl 'Выброс' 12 150)
+$lblEV = Add-SLbl 'Выброс' 12 150
 $lblVE = Add-SLbl "$([int]$Settings.VolEmis)%" 334 150 $Col.Muted
 $volEmis = Add-Volume 76 148 252 'VolEmis' (C '#f87171') $lblVE
 
@@ -1311,11 +1348,12 @@ function Update-Tray($sv, $ev) {
             elseif ($sv.Live) { 'storm' }
             elseif ($sv.Kind -eq 'soon' -and $sv.Next) { $num = "$([int][math]::Max(1.0, [math]::Ceiling(($sv.Next - (Get-NowMs)) / 60000)))"; 'soon' }
             elseif ($ev.Kind -in 'warm','soon' -and $ev.Pct -ge [int]$Settings.Threshold) { 'risk' }
+            elseif (-not $State.SeasonOn) { if ($ev.Kind -eq 'nodata') { 'nodatarad' } else { 'calmrad' } }
             elseif ($sv.Kind -eq 'nodata' -and $ev.Kind -eq 'nodata') { 'nodata' }
             else { 'calm' }
     $key = "$look|$num"
     if ($State.TrayKey -ne $key) { Set-AppIcon $look $num; $State.TrayKey = $key }
-    $t = "Буря: $($sv.Big)`nВыброс: $($ev.Big)"
+    $t = if ($State.SeasonOn) { "Буря: $($sv.Big)`nВыброс: $($ev.Big)" } else { "Выброс: $($ev.Big)" }
     if ($t.Length -gt 63) { $t = $t.Substring(0, 63) }
     $tray.Text = $t
 }
@@ -1350,15 +1388,49 @@ function Test-Alerts($sv, $ev) {
     }
 }
 
+# Вид окна: с бурями (зимнее событие) или только с выбросами
+function Set-SeasonLayout([bool]$on) {
+    $open = $form.ClientSize.Height -gt (S ($BaseH + 20))
+    $script:BaseH = if ($on) { 290 } else { 192 }; $script:SettingsH = if ($on) { 200 } else { 174 }
+    $form.SuspendLayout()
+    foreach ($c in $rowStorm, $lblLead, $cmbLead, $lblSV, $lblVS, $volStorm) { $c.Visible = $on }
+    $miMark.Visible = $on
+    $rowEmis.Top = S $(if ($on) { 148 } else { 50 })
+    foreach ($c in $lblSrc, $btnSet, $btnExit) { $c.Top = S ($BaseH - 42) }
+    $setPanel.Top = S ($BaseH + 4); $setPanel.Height = S ($SettingsH - 16)
+    $lblThr.Left = S $(if ($on) { 240 } else { 12 }); $lblThr.Text = if ($on) { 'Выброс: от' } else { 'Предупредить при шансе выброса от' }
+    $lblEV.Top = S $(if ($on) { 150 } else { 124 }); $lblVE.Top = $lblEV.Top; $volEmis.Top = S $(if ($on) { 148 } else { 122 })
+    $old = $form.BackgroundImage
+    $form.BackgroundImage = New-Background $FormW ($BaseH + $SettingsH) $BaseH
+    if ($old) { $old.Dispose() }
+    $form.ClientSize = New-Object System.Drawing.Size (S $FormW), (S $(if ($open) { $BaseH + $SettingsH } else { $BaseH }))
+    $form.ResumeLayout(); $setPanel.Invalidate($true); $form.Invalidate($true)
+}
+function Update-Season {
+    $on = Test-StormSeason
+    if ($on -ne $State.SeasonOn) { $State.SeasonOn = $on; Set-SeasonLayout $on }
+    if ($Settings.SeasonOn -ne $on) {
+        $first = $null -eq $Settings.SeasonOn
+        $Settings.SeasonOn = $on; Save-Settings
+        if (-not $first) {
+            if ($on) { Show-Alert 'Бури вернулись' 'Снова показываю и бури, и выбросы.' 'info' }
+            else { Show-Alert 'Зимнее событие закончилось' 'Бурь больше нет, теперь показываю только выбросы.' 'info' }
+        }
+    }
+}
+
 function Update-UI {
+    Update-Season
     $sv = Get-StormView; $ev = Get-EmissionView
     if ($form.Visible) { $rowStorm.Invalidate(); $rowEmis.Invalidate() }
     if ($State.LunarOk -or $State.SzmapOk) {
         $conn.ForeColor = $Col.wait
-        $conn.Text = if ($State.StormOk) { '● онлайн' } else { '● онлайн · буря по прогнозу' }
+        $conn.Text = if ($State.StormOk -or -not $State.SeasonOn) { '● онлайн' } else { '● онлайн · буря по прогнозу' }
     } elseif ($State.AnyFetch) { $conn.ForeColor = $Col.live; $conn.Text = '● нет связи' }
 
-    $lblSrc.Text = if ($State.StormOk) { "Бури: lunar-zone.com`nданные игры" }
+    $lblSrc.Text = if (-not $State.SeasonOn) { "Выбросы: szmap.ru
+и lunar-zone.com" }
+                   elseif ($State.StormOk) { "Бури: lunar-zone.com`nданные игры" }
                    elseif (-not $sv.Approx) { "Бури: последняя подтверждённая буря`nдальше — по расписанию" }
                    else { "Бури: авто по времени выброса`nпервая ~5 мин после него, ±3 мин" }
 
@@ -1447,7 +1519,7 @@ Remove-Item (Join-Path `$u 'new') -Recurse -Force -ErrorAction SilentlyContinue
 })
 $Upd = @{ Job = $null; Handle = $null; Next = (Get-Date).AddSeconds(10); Ready = $null; Ticks = 0; Confirm = $null }
 # не перезапускаться перед бурей, во время бури или выброса и пока на экране уведомление
-function Test-UpdateMoment { (-not $toast.Visible) -and (-not $AlertQueue.Count) -and ("$($State.TrayKey)" -in 'calm|', 'nodata|') }
+function Test-UpdateMoment { (-not $toast.Visible) -and (-not $AlertQueue.Count) -and ("$($State.TrayKey)" -in 'calm|', 'nodata|', 'calmrad|', 'nodatarad|') }
 function Update-App {
     # первый запуск после обновления: показать уведомление и подтвердить, что новая версия жива
     $Upd.Ticks++
