@@ -187,7 +187,7 @@ if (-not $OnceMode -and $ShotIdx -lt 0) {
 
 $ScriptDir    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SettingsPath = Join-Path $ScriptDir 'settings.json'
-$AppVersion = '1.3.0'
+$AppVersion = '1.3.1'
 
 # Выброс (как в SZ_CONFIG на szmap.ru)
 $EmissionDuration = 240
@@ -733,7 +733,7 @@ public static class SZIcon {
                     g.ResetClip();
                 }
             }
-            if (sign == "snow") Snow(g, s, c); else if (sign == "rad") Rad(g, s, c); else Num(g, s, sign);
+            if (sign == "snow") Snow(g, s, c); else if (sign == "rad") Rad(g, s, c, Color.White); else if (sign == "radsun") Rad(g, s, c, Color.FromArgb(255, 190, 77)); else Num(g, s, sign);
         }
         return bmp;
     }
@@ -751,13 +751,12 @@ public static class SZIcon {
             }
         }
     }
-    static void Rad(Graphics g, float s, float c) {
+    static void Rad(Graphics g, float s, float c, Color col) {
         float R = s * 0.37f, r0 = s * 0.135f, dot = s * 0.085f;
-        using (GraphicsPath p = new GraphicsPath()) {
+        using (SolidBrush br = new SolidBrush(col)) using (GraphicsPath p = new GraphicsPath()) {
             for (int i = 0; i < 3; i++) { float st = -120 + 120 * i; p.StartFigure(); p.AddArc(c - R, c - R, 2 * R, 2 * R, st, 60); p.AddArc(c - r0, c - r0, 2 * r0, 2 * r0, st + 60, -60); p.CloseFigure(); }
-            g.FillPath(Brushes.White, p);
+            g.FillPath(br, p); g.FillEllipse(br, c - dot, c - dot, dot * 2, dot * 2);
         }
-        g.FillEllipse(Brushes.White, c - dot, c - dot, dot * 2, dot * 2);
     }
     static void Num(Graphics g, float s, string t) {
         using (GraphicsPath p = new GraphicsPath()) using (FontFamily f = new FontFamily("Segoe UI")) {
@@ -787,7 +786,7 @@ public static class SZIcon {
 }
 $IconLooks = @{
     calm  = 'snow', '#4cc9ff', '#2459e6';  soon = '',    '#ffb545', '#f0641e';  storm  = 'snow', '#ff7a85', '#c81e4a'
-    calmrad = 'rad', '#4cc9ff', '#2459e6';  nodatarad = 'rad', '#8b9bb4', '#4b5a73'
+    calmrad = 'radsun', '#74401f', '#2b170f';  nodatarad = 'rad', '#a39a92', '#5a524c'
     risk  = 'rad',  '#ffc23d', '#e07a0c';  emis = 'rad', '#ff6b5e', '#c4162a';  nodata = 'snow', '#8b9bb4', '#4b5a73'
 }
 function Set-AppIcon([string]$look, [string]$num) {
@@ -799,6 +798,100 @@ function Set-AppIcon([string]$look, [string]$num) {
     $State.Icons = @($tray.Icon, $form.Icon)
     foreach ($i in $old) { if ($i) { $i.Dispose() } }
 }
+# Общие кисти фонов: рисуют в $g вызывающей функции
+function Add-Glow($cx, $cy, $rx, $ry, [System.Drawing.Color]$c) {
+    $p = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $p.AddEllipse([float]($cx - $rx), [float]($cy - $ry), [float]($rx * 2), [float]($ry * 2))
+    $b = New-Object System.Drawing.Drawing2D.PathGradientBrush $p
+    $b.CenterColor = $c; $b.SurroundColors = @([System.Drawing.Color]::FromArgb(0, $c))
+    $g.FillPath($b, $p); $b.Dispose(); $p.Dispose()
+}
+function Add-Ridge([double]$baseY, [double]$amp, [System.Drawing.Color]$c, [int]$seed) {
+    $r = New-Object System.Random $seed
+    $pts = New-Object System.Collections.Generic.List[System.Drawing.PointF]
+    $pts.Add((New-Object System.Drawing.PointF 0, $H))
+    $y = $baseY
+    for ($x = 0; $x -le $W; $x += 6) {
+        $y += ($r.NextDouble() - 0.5) * $amp
+        $y = [math]::Min($baseY + $amp * 2, [math]::Max($baseY - $amp * 2, $y))
+        $pts.Add((New-Object System.Drawing.PointF $x, $y))
+    }
+    $pts.Add((New-Object System.Drawing.PointF $W, $H))
+    $g.FillPolygon((New-Object System.Drawing.SolidBrush $c), $pts.ToArray())
+}
+function Add-Tree([double]$x, [double]$base, [double]$th, [System.Drawing.Color]$c) {
+    $b = New-Object System.Drawing.SolidBrush $c
+    for ($k = 0; $k -lt 4; $k++) {
+        $ty = $base - $th + $k * $th * 0.22; $tw = $th * (0.16 + $k * 0.09)
+        $g.FillPolygon($b, @((New-Object System.Drawing.PointF $x, $ty), (New-Object System.Drawing.PointF ($x - $tw), ($ty + $th * 0.34)), (New-Object System.Drawing.PointF ($x + $tw), ($ty + $th * 0.34))))
+    }
+    $g.FillRectangle($b, [float]($x - 1.5), [float]($base - $th * 0.12), 3, [float]($th * 0.14))
+}
+
+# Фон без зимнего события: тёплый закат над Зоной — станция с градирнями, туман, трава, искры
+function New-BackgroundZone([int]$W, [int]$H, [int]$S) {
+    $bmp = New-Object System.Drawing.Bitmap ([int][math]::Ceiling($W * $Sc)), ([int][math]::Ceiling($H * $Sc))
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.ScaleTransform([float]$Sc, [float]$Sc)
+    $g.SmoothingMode = 'AntiAlias'
+    $rnd = New-Object System.Random 1986
+    $gy = $S * 0.80      # линия земли
+
+    # небо
+    $sky = New-Object System.Drawing.Drawing2D.LinearGradientBrush (New-Object System.Drawing.Rectangle 0, 0, $W, ([int]$gy + 2)), (C '#1a1426'), (C '#b4531c'), 90
+    $blend = New-Object System.Drawing.Drawing2D.ColorBlend 4
+    $blend.Colors = @((C '#17131f'), (C '#3a2026'), (C '#7a3a1e'), (C '#b8651f'))
+    $blend.Positions = @(0.0, 0.40, 0.76, 1.0)
+    $sky.InterpolationColors = $blend
+    $g.FillRectangle((New-Object System.Drawing.SolidBrush (C '#0b0a08')), 0, 0, $W, $H)
+    $g.FillRectangle($sky, 0, 0, $W, [int]$gy + 1)
+    # облака и солнце у горизонта
+    Add-Glow ($W * 0.20) ($S * 0.10) ($W * 0.55) ($S * 0.10) (A 110 '#7c2d3a')
+    Add-Glow ($W * 0.80) ($S * 0.20) ($W * 0.50) ($S * 0.08) (A 120 '#c2571f')
+    Add-Glow ($W * 0.42) ($S * 0.74) ($W * 0.45) ($S * 0.34) (A 170 '#ffb545')
+    $g.FillEllipse((New-Object System.Drawing.SolidBrush (A 225 '#ffd48a')), [float]($W * 0.42 - 12), [float]($S * 0.775 - 12), 24, 24)
+
+    # станция: градирни с паром и труба с красным огнём
+    $st = New-Object System.Drawing.SolidBrush (C '#24150f'); $k = $S / 290.0
+    foreach ($q in @(@(0.70, 1.0), @(0.86, 0.82))) {
+        $cx = $W * $q[0]; $hh = 92 * $k * $q[1]; $bw = 34 * $q[1]; $tw = 20 * $q[1]; $mw = 16 * $q[1]; $top = $gy - $hh
+        Add-Glow ($cx + 10) ($top - 12 * $k) ($tw * 2.0) (20 * $k) (A 95 '#e9c39a')
+        Add-Glow ($cx + 34) ($top - 24 * $k) ($tw * 2.6) (20 * $k) (A 60 '#e9c39a')
+        $tp = New-Object System.Drawing.Drawing2D.GraphicsPath
+        $tp.AddBezier([float]($cx - $bw), [float]($gy + 2), [float]($cx - $mw), [float]($gy - $hh * 0.5), [float]($cx - $mw), [float]($gy - $hh * 0.7), [float]($cx - $tw), [float]$top)
+        $tp.AddLine([float]($cx - $tw), [float]$top, [float]($cx + $tw), [float]$top)
+        $tp.AddBezier([float]($cx + $tw), [float]$top, [float]($cx + $mw), [float]($gy - $hh * 0.7), [float]($cx + $mw), [float]($gy - $hh * 0.5), [float]($cx + $bw), [float]($gy + 2))
+        $tp.CloseFigure(); $g.FillPath($st, $tp); $tp.Dispose()
+    }
+    $g.FillRectangle($st, [float]($W * 0.50), [float]($gy - 30 * $k), [float]($W * 0.13), [float](32 * $k))
+    $g.FillRectangle($st, [float]($W * 0.555), [float]($gy - 112 * $k), 6, [float](114 * $k))
+    Add-Glow ($W * 0.555 + 3) ($gy - 112 * $k) 9 9 (A 220 '#ff4d3d')
+
+    Add-Ridge ($S * 0.76) 4 (C '#1c120d') 7
+    # туман
+    Add-Glow ($W * 0.25) ($S * 0.79) ($W * 0.55) ($S * 0.07) (A 70 '#f0a860')
+    Add-Glow ($W * 0.85) ($S * 0.80) ($W * 0.45) ($S * 0.06) (A 55 '#f0a860')
+    # лес по краям, середина открыта
+    for ($i = 0; $i -lt 16; $i++) {
+        $u = $rnd.NextDouble() * 0.20; $x = if ($i % 2) { $W * $u } else { $W * (1 - $u * 0.6) }
+        Add-Tree $x ($S * 0.87 + $rnd.NextDouble() * 8) ((30 + $rnd.NextDouble() * 44) * $k) (C '#0c0806')
+    }
+    Add-Ridge ($S * 0.86) 2 (C '#0d0a07') 23
+    # сухая трава
+    $gp = New-Object System.Drawing.Pen (C '#0d0a07'), 1.1
+    for ($i = 0; $i -lt 150; $i++) {
+        $x = $rnd.NextDouble() * $W; $l = 4 + $rnd.NextDouble() * 11
+        $g.DrawLine($gp, [float]$x, [float]($S * 0.875), [float]($x + ($rnd.NextDouble() - 0.5) * 6), [float]($S * 0.86 - $l))
+    }
+    # искры
+    for ($i = 0; $i -lt 60; $i++) {
+        $x = $rnd.NextDouble() * $W; $y = $rnd.NextDouble() * $H; $sz = 0.8 + $rnd.NextDouble() * 1.6
+        $g.FillEllipse((New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(50 + $rnd.Next(130), 255, 170, 80))), [float]$x, [float]$y, [float]$sz, [float]$sz)
+    }
+    $g.Dispose()
+    $bmp
+}
+
 # Фон: ночная заснеженная Зона — сияние, луна, хребты, ели, ЛЭП, снег
 function New-Background([int]$W, [int]$H, [int]$S) {
     $bmp = New-Object System.Drawing.Bitmap ([int][math]::Ceiling($W * $Sc)), ([int][math]::Ceiling($H * $Sc))
@@ -816,13 +909,6 @@ function New-Background([int]$W, [int]$H, [int]$S) {
     $g.FillRectangle($sky, 0, 0, $W, $H)
 
     # северное сияние — мягкие пятна
-    function Add-Glow($cx, $cy, $rx, $ry, [System.Drawing.Color]$c) {
-        $p = New-Object System.Drawing.Drawing2D.GraphicsPath
-        $p.AddEllipse([float]($cx - $rx), [float]($cy - $ry), [float]($rx * 2), [float]($ry * 2))
-        $b = New-Object System.Drawing.Drawing2D.PathGradientBrush $p
-        $b.CenterColor = $c; $b.SurroundColors = @([System.Drawing.Color]::FromArgb(0, $c))
-        $g.FillPath($b, $p); $b.Dispose(); $p.Dispose()
-    }
     Add-Glow ($W * 0.15) ($S * 0.05) ($W * 0.60) ($S * 0.14) (A 190 '#2dd4bf')
     Add-Glow ($W * 0.55) ($S * 0.02) ($W * 0.60) ($S * 0.12) (A 170 '#22d3ee')
     Add-Glow ($W * 0.95) ($S * 0.08) ($W * 0.50) ($S * 0.16) (A 180 '#a78bfa')
@@ -839,19 +925,6 @@ function New-Background([int]$W, [int]$H, [int]$S) {
     $g.FillEllipse((New-Object System.Drawing.SolidBrush (A 60 '#9fb4d6')), [float]($W * 0.47 - 3), [float]($S * 0.045 - 5), 5, 4)
 
     # хребет с горизонтальной линией
-    function Add-Ridge([double]$baseY, [double]$amp, [System.Drawing.Color]$c, [int]$seed) {
-        $r = New-Object System.Random $seed
-        $pts = New-Object System.Collections.Generic.List[System.Drawing.PointF]
-        $pts.Add((New-Object System.Drawing.PointF 0, $H))
-        $y = $baseY
-        for ($x = 0; $x -le $W; $x += 6) {
-            $y += ($r.NextDouble() - 0.5) * $amp
-            $y = [math]::Min($baseY + $amp * 2, [math]::Max($baseY - $amp * 2, $y))
-            $pts.Add((New-Object System.Drawing.PointF $x, $y))
-        }
-        $pts.Add((New-Object System.Drawing.PointF $W, $H))
-        $g.FillPolygon((New-Object System.Drawing.SolidBrush $c), $pts.ToArray())
-    }
     Add-Ridge ($S * 0.52) 6 (C '#0d1b2e') 7
     Add-Ridge ($S * 0.64) 7 (C '#0a1524') 11
 
@@ -872,14 +945,6 @@ function New-Background([int]$W, [int]$H, [int]$S) {
     $g.DrawBezier($wire, [float]($W * 0.62 + 12), [float]($S * 0.50 + 10), [float]($W * 0.78), [float]($S * 0.57), [float]($W * 0.9), [float]($S * 0.56), [float]$W, [float]($S * 0.54))
 
     # ели на переднем плане
-    function Add-Tree([double]$x, [double]$base, [double]$th, [System.Drawing.Color]$c) {
-        $b = New-Object System.Drawing.SolidBrush $c
-        for ($k = 0; $k -lt 4; $k++) {
-            $ty = $base - $th + $k * $th * 0.22; $tw = $th * (0.16 + $k * 0.09)
-            $g.FillPolygon($b, @((New-Object System.Drawing.PointF $x, $ty), (New-Object System.Drawing.PointF ($x - $tw), ($ty + $th * 0.34)), (New-Object System.Drawing.PointF ($x + $tw), ($ty + $th * 0.34))))
-        }
-        $g.FillRectangle($b, [float]($x - 1.5), [float]($base - $th * 0.12), 3, [float]($th * 0.14))
-    }
     $fy = $S * 0.84
     for ($i = 0; $i -lt 26; $i++) {
         $x = $rnd.NextDouble() * $W; $treeH = 30 + $rnd.NextDouble() * 50
@@ -1401,7 +1466,7 @@ function Set-SeasonLayout([bool]$on) {
     $lblThr.Left = S $(if ($on) { 240 } else { 12 }); $lblThr.Text = if ($on) { 'Выброс: от' } else { 'Предупредить при шансе выброса от' }
     $lblEV.Top = S $(if ($on) { 150 } else { 124 }); $lblVE.Top = $lblEV.Top; $volEmis.Top = S $(if ($on) { 148 } else { 122 })
     $old = $form.BackgroundImage
-    $form.BackgroundImage = New-Background $FormW ($BaseH + $SettingsH) $BaseH
+    $form.BackgroundImage = if ($on) { New-Background $FormW ($BaseH + $SettingsH) $BaseH } else { New-BackgroundZone $FormW ($BaseH + $SettingsH) $BaseH }
     if ($old) { $old.Dispose() }
     $form.ClientSize = New-Object System.Drawing.Size (S $FormW), (S $(if ($open) { $BaseH + $SettingsH } else { $BaseH }))
     $form.ResumeLayout(); $setPanel.Invalidate($true); $form.Invalidate($true)
